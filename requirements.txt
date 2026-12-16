@@ -1,0 +1,4 @@
+python-telegram-bot>=20.0,<22.0
+qrcode>=7.4
+Pillow>=10.0
+python-dotenv>=1.0
