@@ -33,10 +33,13 @@ The bot continues to receive Telegram updates using polling and also starts a
 small HTTP health server on `0.0.0.0:$PORT` (`8080` locally). `GET /health`
 returns `200 OK`; `/` is also accepted for host health checks.
 
-For a Render Web Service, use `python qr_bot.py` as the start command. An
-external uptime monitor can request `https://<your-service>.onrender.com/health`
-at a cadence allowed by your plan. This may reduce idle sleep, but does not
-bypass Render plan limits or guarantee uninterrupted uptime.
+For a Render Web Service, use `python qr_bot.py` as the start command. When
+`RENDER_EXTERNAL_URL` or `WEBAPP_URL` is configured with the public service URL,
+the bot sends a lightweight request to its own `/health` endpoint every ten
+minutes in the background. Network errors are logged without interrupting the
+bot. An external uptime monitor can also request the health endpoint at a cadence
+allowed by your plan. These pings may reduce idle sleep, but do not bypass Render
+plan limits or guarantee uninterrupted uptime.
 
 Set `WEBAPP_URL` in Render to the service's public HTTPS root URL (for example,
 `https://your-service.onrender.com`) to enable the visual colour picker. The bot
