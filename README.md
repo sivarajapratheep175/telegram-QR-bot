@@ -5,7 +5,8 @@ corner styles, and a JPG/PNG image at the centre.
 
 ## Setup
 
-1. Install Python 3.10 or newer.
+1. Install Python 3.10 or newer. `python-telegram-bot` 22.x is required for
+   compatibility with Python 3.14's event-loop behavior.
 2. Install dependencies:
    ```powershell
    pip install -r requirements.txt
@@ -15,6 +16,9 @@ corner styles, and a JPG/PNG image at the centre.
    ```powershell
    python qr_bot.py
    ```
+
+When deploying, ensure the host installs the current `requirements.txt` rather
+than a cached older `python-telegram-bot` version, then redeploy.
 
 ## Commands
 
