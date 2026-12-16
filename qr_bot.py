@@ -1,20 +1,69 @@
 """QR code bot: colours, dot styles, corner styles and a centre image."""
 import asyncio
+import json
 import logging
 import os
+import re
 from io import BytesIO
+from urllib.parse import urlencode, urlsplit
 
 import qrcode
 from PIL import Image, ImageColor, ImageDraw, ImageOps
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import (InlineKeyboardButton as Btn, InlineKeyboardMarkup, InputMediaPhoto,
+                     KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo)
 from telegram.error import BadRequest
-from telegram.ext import (ApplicationBuilder, CallbackQueryHandler, CommandHandler,
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 SIZE = 1200          # output pixels
 BORDER = 4           # quiet zone, in modules
 MAX_TEXT = 600
 MAX_LOGO_BYTES = 5 * 1024 * 1024
+HEX_COLOUR = re.compile(r"#[0-9A-Fa-f]{6}\Z")
+
+COLOUR_PICKER_HTML = b"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <title>Choose a QR colour</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 0; padding: 24px;
+      color: var(--tg-theme-text-color, #222);
+      background: var(--tg-theme-bg-color, #fff); }
+    main { max-width: 420px; margin: auto; }
+    input { display: block; width: 100%; height: 100px; margin: 20px 0; }
+    button { width: 100%; padding: 14px; border: 0; border-radius: 10px;
+      color: var(--tg-theme-button-text-color, #fff);
+      background: var(--tg-theme-button-color, #2481cc); font-size: inherit; }
+    #error { color: #b00020; }
+  </style>
+</head>
+<body>
+  <main>
+    <h2>Choose a QR colour</h2>
+    <input id="colour" type="color" value="#000000" aria-label="Choose a colour">
+    <button id="apply" type="button">Use this colour</button>
+    <p id="error" role="alert"></p>
+  </main>
+  <script>
+    const app = window.Telegram && window.Telegram.WebApp;
+    const picker = document.getElementById("colour");
+    const initial = new URLSearchParams(location.search).get("color");
+    if (/^#[0-9a-f]{6}$/i.test(initial || "")) picker.value = initial;
+    if (app) app.ready();
+    document.getElementById("apply").addEventListener("click", () => {
+      if (!app) {
+        document.getElementById("error").textContent =
+          "Open this page from the Telegram bot to apply the colour.";
+        return;
+      }
+      app.sendData(JSON.stringify({ color: picker.value.toUpperCase() }));
+    });
+  </script>
+</body>
+</html>"""
 
 COLOURS = {"Black": "#000000", "Blue": "#0B3D91", "Green": "#0B6B3A",
            "Red": "#9B111E", "Purple": "#4B1D7A", "Brown": "#5A3310"}
@@ -31,24 +80,28 @@ TEXT = {
            "download": "✅ Download", "reset": "↩️ Reset", "back": "⬅️ Back", "hex": "✏️ Custom HEX",
            "ask_logo": "Send the image for the centre.", "ask_hex": "Send a colour like #1A2B3C.",
            "bad_hex": "That is not a colour. Send it like #1A2B3C.",
-           "contrast": "Hard to scan. Use a dark colour on a light background.",
+           "contrast": "Low contrast may make this QR hard to scan. You can still use it; dark colours on a light background scan best.",
            "long": f"Too long. Send up to {MAX_TEXT} characters.",
            "bad_image": "Could not read that image. Send a JPG or PNG under 5 MB.",
            "expired": "Send your link or text again.",
-           "help": "Send text or a link, customise the preview, then use Download.",
-           "cancelled": "Customisation cancelled. Send a link or text to start again."},
+           "help": "Send text or a link, customise the preview, then use Download. Use the background menu for transparency.",
+           "cancelled": "Customisation cancelled. Send a link or text to start again.",
+           "transparent": "🫥 Transparent", "pick_colour": "🎨 Choose any colour",
+           "ask_picker": "Open the colour picker below.", "colour_set": "Colour updated."},
     "ta": {"start": "QR code உருவாக்க link அல்லது text அனுப்புங்கள்.", "lang": "மொழியைத் தேர்ந்தெடுங்கள்:",
            "preview": "Style-ஐ மாற்றி, பிறகு download செய்யுங்கள்.", "fg": "🎨 நிறம்", "bg": "⬜ பின்னணி",
            "dot": "⚫ புள்ளிகள்", "corner": "🔲 மூலைகள்", "logo": "🖼 படம் சேர்", "nologo": "❌ படம் நீக்கு",
            "download": "✅ பதிவிறக்கு", "reset": "↩️ மீட்டமை", "back": "⬅️ பின்", "hex": "✏️ HEX நிறம்",
            "ask_logo": "நடுவில் வைக்க வேண்டிய படத்தை அனுப்புங்கள்.", "ask_hex": "#1A2B3C போல நிறத்தை அனுப்புங்கள்.",
            "bad_hex": "இது நிறம் அல்ல. #1A2B3C போல அனுப்புங்கள்.",
-           "contrast": "Scan ஆகாது. வெளிர் பின்னணியில் அடர் நிறம் பயன்படுத்துங்கள்.",
+           "contrast": "குறைந்த contrast-ல் scan செய்வது கடினமாகலாம். இதைப் பயன்படுத்தலாம்; வெளிர் பின்னணியில் அடர் நிறம் சிறப்பாக scan ஆகும்.",
            "long": f"மிக நீளம். {MAX_TEXT} எழுத்துகள் வரை அனுப்புங்கள்.",
            "bad_image": "படத்தைப் படிக்க முடியவில்லை. 5 MB-க்குள் JPG/PNG அனுப்புங்கள்.",
            "expired": "Link அல்லது text-ஐ மீண்டும் அனுப்புங்கள்.",
-           "help": "Text அல்லது link அனுப்புங்கள், preview style மாற்றுங்கள், பிறகு Download செய்யுங்கள்.",
-           "cancelled": "தேர்வு ரத்தானது. மீண்டும் link அல்லது text அனுப்புங்கள்."},
+           "help": "Text அல்லது link அனுப்புங்கள், preview style மாற்றி, பிறகு Download செய்யுங்கள். Background menu-வில் transparent தேர்வு உண்டு.",
+           "cancelled": "தேர்வு ரத்தானது. மீண்டும் link அல்லது text அனுப்புங்கள்.",
+           "transparent": "🫥 வெளிப்படையானது", "pick_colour": "🎨 விருப்ப நிறம்",
+           "ask_picker": "கீழே உள்ள நிறத் தேர்வியைத் திறக்கவும்.", "colour_set": "நிறம் மாற்றப்பட்டது."},
 }
 
 
@@ -60,7 +113,17 @@ def luminance(colour):
 
 def readable(fg, bg):
     """Dots must be clearly darker than the background."""
+    if bg == "transparent":
+        bg = "#FFFFFF"
     return (luminance(bg) + 0.05) / (luminance(fg) + 0.05) >= 4.5
+
+
+def set_colour(context, kind, colour):
+    if kind not in ("fg", "bg") or not HEX_COLOUR.fullmatch(colour):
+        return False
+    candidate = {**style_of(context), kind: colour.upper()}
+    context.user_data["style"] = candidate
+    return True
 
 
 def render(data, style, logo=None):
@@ -72,7 +135,10 @@ def render(data, style, logo=None):
     cell = SIZE * 2 // (n + 2 * BORDER)          # draw at 2x for smooth edges
     side = cell * (n + 2 * BORDER)
     fg, bg = style["fg"], style["bg"]
-    image = Image.new("RGB", (side, side), bg)
+    transparent = bg == "transparent"
+    image = Image.new("RGBA" if transparent else "RGB", (side, side),
+                      (0, 0, 0, 0) if transparent else bg)
+    eye_background = (0, 0, 0, 0) if transparent else bg
     draw = ImageDraw.Draw(image)
     eyes = [(0, 0), (0, n - 7), (n - 7, 0)]      # (row, column)
 
@@ -116,7 +182,7 @@ def render(data, style, logo=None):
                         draw.rectangle([x0 + cell / 2, y0, x1 + cell / 2, y1], fill=fg)
 
     for row, col in eyes:
-        for offset, width, colour in ((0, 7, fg), (1, 5, bg), (2, 3, fg)):
+        for offset, width, colour in ((0, 7, fg), (1, 5, eye_background), (2, 3, fg)):
             area = box(row + offset, col + offset, width)
             if style["corner"] == "circle":
                 draw.ellipse(area, fill=colour)
@@ -152,6 +218,23 @@ def style_of(context):
     return context.user_data.setdefault("style", dict(DEFAULTS))
 
 
+def colour_picker_url(context, kind):
+    base_url = os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    if not base_url:
+        return None
+    try:
+        parsed = urlsplit(base_url)
+    except ValueError:
+        return None
+    if (parsed.scheme.lower() != "https" or not parsed.netloc
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        return None
+    colour = style_of(context).get(kind)
+    if not isinstance(colour, str) or not HEX_COLOUR.fullmatch(colour):
+        colour = "#FFFFFF"
+    return f"{base_url.rstrip('/')}/color-picker?{urlencode({'color': colour})}"
+
+
 def main_keyboard(context):
     def b(key, action):
         return Btn(t(context, key), callback_data=action)
@@ -169,6 +252,11 @@ def option_keyboard(context, kind):
     if kind in ("fg", "bg"):
         palette = COLOURS if kind == "fg" else BACKGROUNDS
         buttons = [Btn(name, callback_data=f"set:{kind}:{value}") for name, value in palette.items()]
+        if kind == "bg":
+            buttons.append(Btn(t(context, "transparent"), callback_data="set:bg:transparent"))
+        picker_url = colour_picker_url(context, kind)
+        if picker_url:
+            buttons.append(Btn(t(context, "pick_colour"), callback_data=f"picker:{kind}"))
         buttons.append(Btn(t(context, "hex"), callback_data=f"hex:{kind}"))
     else:
         names = DOTS if kind == "dot" else CORNERS
@@ -211,7 +299,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     context.user_data["lang"] = lang
     context.chat_data.pop("qr_job", None)
-    await update.message.reply_text(t(context, "start"))
+    await update.message.reply_text(t(context, "start"), reply_markup=ReplyKeyboardRemove())
 
 
 async def language(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -228,28 +316,21 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = context.user_data.get("lang", "en")
     context.user_data.clear()
     context.user_data["lang"] = lang
-    await update.message.reply_text(t(context, "cancelled"))
+    await update.message.reply_text(t(context, "cancelled"), reply_markup=ReplyKeyboardRemove())
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     waiting = context.user_data.get("waiting")
     if waiting in ("fg", "bg"):
-        if not text.startswith("#"):
+        if not HEX_COLOUR.fullmatch(text):
             await update.message.reply_text(t(context, "bad_hex"))
             return
-        try:
-            if len(text) != 7:
-                raise ValueError
-            ImageColor.getrgb(text.upper())
-        except ValueError:
+        if not set_colour(context, waiting, text):
             await update.message.reply_text(t(context, "bad_hex"))
             return
-        candidate = {**style_of(context), waiting: text.upper()}
-        if not readable(candidate["fg"], candidate["bg"]):
+        if not readable(style_of(context)["fg"], style_of(context)["bg"]):
             await update.message.reply_text(t(context, "contrast"))
-            return
-        context.user_data["style"] = candidate
     else:
         if len(text) > MAX_TEXT:
             await update.message.reply_text(t(context, "long"))
@@ -259,6 +340,36 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "data" not in context.user_data:
         await update.message.reply_text(t(context, "expired"))
         return
+    await show_preview(update, context, new=True)
+
+
+async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if message is None or message.web_app_data is None:
+        return
+    kind = context.user_data.get("waiting")
+    try:
+        payload = json.loads(message.web_app_data.data)
+    except json.JSONDecodeError:
+        await message.reply_text(t(context, "bad_hex"))
+        return
+    colour = payload.get("color") if isinstance(payload, dict) else None
+    if not isinstance(colour, str) or not HEX_COLOUR.fullmatch(colour):
+        await message.reply_text(t(context, "bad_hex"))
+        return
+    if kind not in ("fg", "bg"):
+        await message.reply_text(t(context, "expired"))
+        return
+    if not set_colour(context, kind, colour):
+        await message.reply_text(t(context, "bad_hex"))
+        return
+    low_contrast = not readable(style_of(context)["fg"], style_of(context)["bg"])
+    context.user_data.pop("waiting", None)
+    context.user_data.pop("picker_keyboard", None)
+    await message.reply_text(
+        t(context, "contrast") if low_contrast else t(context, "colour_set"),
+        reply_markup=ReplyKeyboardRemove(),
+    )
     await show_preview(update, context, new=True)
 
 
@@ -290,6 +401,10 @@ async def on_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     action, _, value = query.data.partition(":")
+    removing_picker = (
+        action in ("back", "reset", "nologo")
+        and context.user_data.pop("picker_keyboard", False)
+    )
     if action == "lang":
         context.user_data["lang"] = value
         await query.answer()
@@ -305,7 +420,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         valid = (
             kind == "fg" and choice in COLOURS.values()
         ) or (
-            kind == "bg" and choice in BACKGROUNDS.values()
+            kind == "bg" and (choice in BACKGROUNDS.values() or choice == "transparent")
         ) or (
             kind == "dot" and choice in DOTS
         ) or (
@@ -322,7 +437,22 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     context.user_data.pop("waiting", None)
     if action == "menu":
+        if value in ("fg", "bg"):
+            context.user_data["waiting"] = value
         await query.edit_message_reply_markup(option_keyboard(context, value))
+    elif action == "picker":
+        picker_url = colour_picker_url(context, value)
+        if value not in ("fg", "bg") or not picker_url:
+            await query.message.reply_text(t(context, "ask_hex"))
+            return
+        context.user_data["waiting"] = value
+        picker_button = KeyboardButton(t(context, "pick_colour"),
+                                       web_app=WebAppInfo(url=picker_url))
+        keyboard = ReplyKeyboardMarkup(
+            [[picker_button]], resize_keyboard=True, one_time_keyboard=True
+        )
+        context.user_data["picker_keyboard"] = True
+        await query.message.reply_text(t(context, "ask_picker"), reply_markup=keyboard)
     elif action == "hex":
         context.user_data["waiting"] = value
         await query.message.reply_text(t(context, "ask_hex"))
@@ -330,6 +460,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(t(context, "ask_logo"))
     elif action == "back":
         await query.edit_message_reply_markup(main_keyboard(context))
+        if removing_picker:
+            await query.message.reply_text(t(context, "start"),
+                                           reply_markup=ReplyKeyboardRemove())
     elif action == "download":
         png = await asyncio.to_thread(render, context.user_data["data"], style,
                                       context.user_data.get("logo"))
@@ -340,7 +473,63 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("logo", None)
         elif action == "nologo":
             context.user_data.pop("logo", None)
+        if removing_picker:
+            await query.message.reply_text(t(context, "start"),
+                                           reply_markup=ReplyKeyboardRemove())
         await show_preview(update, context)
+
+
+async def health_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    try:
+        request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        writer.close()
+        await writer.wait_closed()
+        return
+
+    request_line = request.partition(b"\r\n")[0].decode("ascii", "replace").split()
+    method = request_line[0] if request_line else ""
+    path = request_line[1].partition("?")[0] if len(request_line) > 1 else ""
+    if method == "GET" and path in ("", "/", "/health"):
+        status, body = "200 OK", b"OK\n"
+        content_type = "text/plain; charset=utf-8"
+    elif method == "GET" and path == "/color-picker":
+        status, body = "200 OK", COLOUR_PICKER_HTML
+        content_type = "text/html; charset=utf-8"
+    elif method == "GET":
+        status, body = "404 Not Found", b"Not Found\n"
+        content_type = "text/plain; charset=utf-8"
+    else:
+        status, body = "405 Method Not Allowed", b"Method Not Allowed\n"
+        content_type = "text/plain; charset=utf-8"
+    response = (
+        f"HTTP/1.1 {status}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    writer.write(response)
+    try:
+        await writer.drain()
+    except ConnectionError:
+        pass
+    writer.close()
+    await writer.wait_closed()
+
+
+async def start_health_server(application: Application):
+    port = int(os.getenv("PORT", "8080"))
+    application.bot_data["health_server"] = await asyncio.start_server(
+        health_request, host="0.0.0.0", port=port
+    )
+    logging.info("Health endpoint listening on port %s", port)
+
+
+async def stop_health_server(application: Application):
+    server = application.bot_data.pop("health_server", None)
+    if server:
+        server.close()
+        await server.wait_closed()
 
 
 def main():
@@ -354,12 +543,16 @@ def main():
     token = os.getenv("QR_BOT_TOKEN")
     if not token:
         raise SystemExit("Set QR_BOT_TOKEN in .env")
-    app = ApplicationBuilder().token(token).build()
+    app = (ApplicationBuilder().token(token)
+           .post_init(start_health_server)
+           .post_shutdown(stop_health_server)
+           .build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("lang", language))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("cancel", reset))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, on_web_app_data))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image))
     app.add_handler(CallbackQueryHandler(on_button))
